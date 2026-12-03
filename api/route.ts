@@ -150,6 +150,16 @@ router.post("/transit", async (req: Request, res: Response) => {
     }
 
     const coordinates: Array<[number, number]> = [];
+    const routeSegments: Array<{
+      type: "walk" | "subway" | "bus" | "railway";
+      line?: string;
+      from?: string;
+      to?: string;
+      stops?: number;
+      fromLocation?: [number, number];
+      toLocation?: [number, number];
+      coordinates: Array<[number, number]>;
+    }> = [];
     const steps: Array<{
       type: "walk" | "subway" | "bus" | "railway";
       line?: string;
@@ -158,9 +168,20 @@ router.post("/transit", async (req: Request, res: Response) => {
       stops?: number;
       distance?: number;
       duration?: number;
+      fromLocation?: [number, number];
+      toLocation?: [number, number];
       text: string;
     }> = [];
     const lineNames: string[] = [];
+
+    const parsePointToWgs84 = (loc?: string): [number, number] | undefined => {
+      if (!loc || typeof loc !== "string") return undefined;
+      const [lngStr, latStr] = loc.split(",");
+      const lng = parseFloat(lngStr);
+      const lat = parseFloat(latStr);
+      if (Number.isNaN(lng) || Number.isNaN(lat)) return undefined;
+      return gcj02ToWgs84(lng, lat);
+    };
 
     const segments = Array.isArray(transit.segments) ? transit.segments : [];
     for (const seg of segments) {
@@ -168,14 +189,26 @@ router.post("/transit", async (req: Request, res: Response) => {
       if (seg?.walking?.steps && Array.isArray(seg.walking.steps)) {
         const walkDist = parseInt(seg.walking.distance || "0", 10);
         const walkDur = parseInt(seg.walking.duration || "0", 10);
+        const walkCoords: Array<[number, number]> = [];
         for (const ws of seg.walking.steps) {
-          coordinates.push(...parsePolylineToWgs84(ws.polyline));
+          walkCoords.push(...parsePolylineToWgs84(ws.polyline));
+        }
+        coordinates.push(...walkCoords);
+        if (walkCoords.length >= 2) {
+          routeSegments.push({
+            type: "walk",
+            fromLocation: walkCoords[0],
+            toLocation: walkCoords[walkCoords.length - 1],
+            coordinates: walkCoords,
+          });
         }
         if (walkDist > 20) {
           steps.push({
             type: "walk",
             distance: walkDist,
             duration: walkDur,
+            fromLocation: walkCoords[0],
+            toLocation: walkCoords[walkCoords.length - 1],
             text: `步行 ${walkDist} 米`,
           });
         }
@@ -184,10 +217,10 @@ router.post("/transit", async (req: Request, res: Response) => {
       // Bus / Subway part
       if (seg?.bus?.buslines && Array.isArray(seg.bus.buslines) && seg.bus.buslines.length > 0) {
         const line = seg.bus.buslines[0];
-        coordinates.push(...parsePolylineToWgs84(line.polyline));
+        const lineCoords = parsePolylineToWgs84(line.polyline);
+        coordinates.push(...lineCoords);
 
         const rawName: string = line.name || "公交";
-        // Clean line name like "地铁3号线(成都医学院--双流西站)" -> "地铁3号线"
         const shortName = rawName.split("(")[0].trim();
         const isSubway =
           (line.type && String(line.type).includes("地铁")) ||
@@ -195,17 +228,37 @@ router.post("/transit", async (req: Request, res: Response) => {
           shortName.includes("轨道");
         const fromStop = line.departure_stop?.name || "";
         const toStop = line.arrival_stop?.name || "";
-        const viaCount = Array.isArray(line.via_stops) ? line.via_stops.length + 1 : parseInt(line.via_num || "0", 10) + 1;
+        const fromLocation = parsePointToWgs84(line.departure_stop?.location) || lineCoords[0];
+        const toLocation = parsePointToWgs84(line.arrival_stop?.location) || lineCoords[lineCoords.length - 1];
+        const viaCount = Array.isArray(line.via_stops)
+          ? line.via_stops.length + 1
+          : parseInt(line.via_num || "0", 10) + 1;
+
+        const segType = isSubway ? "subway" : "bus";
+        if (lineCoords.length >= 2) {
+          routeSegments.push({
+            type: segType,
+            line: shortName,
+            from: fromStop,
+            to: toStop,
+            stops: viaCount > 0 ? viaCount : undefined,
+            fromLocation,
+            toLocation,
+            coordinates: lineCoords,
+          });
+        }
 
         lineNames.push(shortName);
         steps.push({
-          type: isSubway ? "subway" : "bus",
+          type: segType,
           line: shortName,
           from: fromStop,
           to: toStop,
           stops: viaCount > 0 ? viaCount : undefined,
           distance: parseInt(line.distance || "0", 10),
           duration: parseInt(line.duration || "0", 10),
+          fromLocation,
+          toLocation,
           text: `${shortName}：${fromStop} → ${toStop}${viaCount > 0 ? `（${viaCount}站）` : ""}`,
         });
       }
@@ -213,12 +266,27 @@ router.post("/transit", async (req: Request, res: Response) => {
       // Railway part (intercity train)
       if (seg?.railway?.name) {
         const rail = seg.railway;
+        const fromLocation = parsePointToWgs84(rail.departure_stop?.location);
+        const toLocation = parsePointToWgs84(rail.arrival_stop?.location);
         lineNames.push(rail.name);
+        if (fromLocation && toLocation) {
+          routeSegments.push({
+            type: "railway",
+            line: rail.name,
+            from: rail.departure_stop?.name || "",
+            to: rail.arrival_stop?.name || "",
+            fromLocation,
+            toLocation,
+            coordinates: [fromLocation, toLocation],
+          });
+        }
         steps.push({
           type: "railway",
           line: rail.name,
           from: rail.departure_stop?.name || "",
           to: rail.arrival_stop?.name || "",
+          fromLocation,
+          toLocation,
           text: `铁路 ${rail.name}：${rail.departure_stop?.name || ""} → ${rail.arrival_stop?.name || ""}`,
         });
       }
@@ -251,6 +319,7 @@ router.post("/transit", async (req: Request, res: Response) => {
         cost,
         summary,
         steps,
+        segments: routeSegments,
         geometry: {
           type: "LineString",
           coordinates,
