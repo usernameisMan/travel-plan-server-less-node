@@ -69,9 +69,9 @@ router.get("/:shareCode", async (req: Request, res: Response) => {
           order: { sortOrder: "ASC" },
         });
 
-        // Attach markers to each day
+        // Attach markers to each day (coerce to String to handle PG numeric/text differences)
         itineraryDays.forEach((day) => {
-          day.markers = markers.filter((marker) => marker.dayId === day.id);
+          day.markers = markers.filter((marker) => String(marker.dayId) === String(day.id));
         });
       }
 

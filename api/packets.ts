@@ -470,7 +470,7 @@ router.post("/clone/:shareCode", async (req: Request, res: Response) => {
           })
         );
 
-        const dayMarkers = sourceMarkers.filter((m) => m.dayId === day.id);
+        const dayMarkers = sourceMarkers.filter((m) => String(m.dayId) === String(day.id));
         dayMarkers.forEach((marker, markerIndex) => {
           newMarkers.push(
             txMarkerRepo.create({
