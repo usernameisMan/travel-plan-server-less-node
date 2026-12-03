@@ -123,6 +123,14 @@ router.post("/transit", async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: "Invalid origin or destination coordinates" });
     }
 
+    if (outOfChina(oLng, oLat) || outOfChina(dLng, dLat)) {
+      return res.json({
+        success: false,
+        overseas: true,
+        message: "海外地区暂不支持高德实时公交路线，请参考行程文字换乘建议或跳转 Google Maps 查看实时班次",
+      });
+    }
+
     const [gcjOLng, gcjOLat] = wgs84ToGcj02(oLng, oLat);
     const [gcjDLng, gcjDLat] = wgs84ToGcj02(dLng, dLat);
 
