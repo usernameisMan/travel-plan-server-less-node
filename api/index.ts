@@ -6,6 +6,8 @@ import { requestLoggingMiddleware, errorLoggingMiddleware } from "./middleware/l
 import packetsRouter from "./packets";
 import sharedRouter from "./shared";
 import aiRouter from "./ai";
+import routeRouter from "./route";
+import { marketplacePublicRouter, marketplaceAuthRouter } from "./marketplace";
 import { initializeDatabase } from "../lib/data-source";
 
 const app: Express = express();
@@ -27,7 +29,7 @@ app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader(
     "Access-Control-Allow-Methods",
-    "GET, POST, PUT, DELETE, OPTIONS"
+    "GET, POST, PUT, PATCH, DELETE, OPTIONS"
   );
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   res.setHeader("Access-Control-Allow-Credentials", "true");
@@ -59,10 +61,19 @@ const ensureDbReady: express.RequestHandler = async (_req, res, next) => {
 // Register shared routes (no authentication required)
 app.use("/api/shared", ensureDbReady, sharedRouter);
 
+// Register public marketplace routes (browse & detail with optional auth)
+app.use("/api/marketplace", ensureDbReady, marketplacePublicRouter);
+
+// Register Gaode transit routing route
+app.use("/api/route", routeRouter);
+
 // Apply Auth0 middleware to authenticated routes
 app.use(checkJwt);
 app.use(extractUser); // Extract user information
 app.use(handleAuthError);
+
+// Register authenticated marketplace routes (favorite, acquire, clone, library)
+app.use("/api/marketplace", ensureDbReady, marketplaceAuthRouter);
 
 // Example route: demonstrate how to get user ID
 app.get("/user/profile", (req, res) => {

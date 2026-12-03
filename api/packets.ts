@@ -705,6 +705,57 @@ router.put(
   }
 );
 
+// PATCH /api/packets/:id/publish — Creator publish/unpublish & pricing for Marketplace
+router.patch("/:id/publish", async (req: Request, res: Response) => {
+  try {
+    const userId = req.user?.sub;
+    const packetId = parsePacketId(req.params.id);
+    if (!userId) {
+      return res.status(401).json(new PacketErrorResponseDto("User not authenticated"));
+    }
+    if (packetId === null) {
+      return res.status(400).json(new PacketErrorResponseDto("Invalid packet ID"));
+    }
+
+    const { isPublic, cost, currencyCode, description, coverImgUrl } = req.body as {
+      isPublic?: boolean;
+      cost?: string | number;
+      currencyCode?: string;
+      description?: string;
+      coverImgUrl?: string;
+    };
+
+    const packetRepository = AppDataSource.getRepository(Packet);
+    const packet = await packetRepository.findOne({ where: { id: packetId, userId } });
+    if (!packet) {
+      return res.status(404).json(new PacketErrorResponseDto("Packet not found or access denied"));
+    }
+
+    if (typeof isPublic === "boolean") {
+      packet.isPublic = isPublic;
+    }
+    if (cost !== undefined) {
+      const parsed = Math.max(0, Number(cost) || 0);
+      packet.cost = parsed.toFixed(2);
+    }
+    if (currencyCode) {
+      packet.currencyCode = String(currencyCode).slice(0, 3).toUpperCase();
+    }
+    if (typeof description === "string") {
+      packet.description = description;
+    }
+    if (coverImgUrl !== undefined) {
+      packet.coverImgUrl = coverImgUrl || "";
+    }
+
+    const saved = await packetRepository.save(packet);
+    res.json(new PacketSingleResponseDto(saved, "Marketplace listing updated successfully"));
+  } catch (error) {
+    console.error("Error publishing packet to marketplace:", error);
+    res.status(500).json(new PacketErrorResponseDto("Internal server error"));
+  }
+});
+
 // DELETE /api/packets/:id - Delete packet
 router.delete("/:id", async (req: Request, res: Response) => {
   try {

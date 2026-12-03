@@ -190,6 +190,7 @@ export class PacketResponseDto {
   updatedAt: Date;
   itineraryDays: any;
   coverImgUrl: string;
+  isPublic?: boolean;
   days?: number;
   places?: number;
   shareCode?: string | null;
@@ -201,6 +202,7 @@ export class PacketResponseDto {
     this.id = packet.id;
     this.name = packet.name;
     this.coverImgUrl = packet.coverImgUrl;
+    this.isPublic = Boolean(packet.isPublic);
     this.userId = packet.userId;
     this.description = packet.description;
     this.cost = packet.cost;
