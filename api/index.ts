@@ -8,6 +8,7 @@ import sharedRouter from "./shared";
 import aiRouter from "./ai";
 import routeRouter from "./route";
 import { marketplacePublicRouter, marketplaceAuthRouter } from "./marketplace";
+import { creatorPublicRouter, creatorAuthRouter } from "./creator";
 import { initializeDatabase } from "../lib/data-source";
 
 const app: Express = express();
@@ -64,6 +65,9 @@ app.use("/api/shared", ensureDbReady, sharedRouter);
 // Register public marketplace routes (browse & detail with optional auth)
 app.use("/api/marketplace", ensureDbReady, marketplacePublicRouter);
 
+// Register public creator/review/webhook routes
+app.use("/api", ensureDbReady, creatorPublicRouter);
+
 // Register Gaode transit routing route
 app.use("/api/route", routeRouter);
 
@@ -74,6 +78,9 @@ app.use(handleAuthError);
 
 // Register authenticated marketplace routes (favorite, acquire, clone, library)
 app.use("/api/marketplace", ensureDbReady, marketplaceAuthRouter);
+
+// Register authenticated creator/redeem/review/stripe routes
+app.use("/api", ensureDbReady, creatorAuthRouter);
 
 // Example route: demonstrate how to get user ID
 app.get("/user/profile", (req, res) => {

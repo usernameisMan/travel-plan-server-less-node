@@ -96,6 +96,13 @@ async function enrichMarketplacePackets(packets: Packet[], currentUserId?: strin
   return packets.map((packet) => {
     const pid = packet.id.toString();
     const sortedDays = sortDays(daysByPacket.get(pid) || []);
+    const priceNum = parseFloat(packet.cost || "0") || 0;
+    const isPaid = priceNum > 0;
+    const isOwner = Boolean(currentUserId && packet.userId === currentUserId);
+    const isUnlocked = isOwner || !isPaid || userPurchasedSet.has(pid);
+
+    // Anti-leak protection: unpaid paid guides only expose the first 2 preview pins on marketplace cover
+    const maxPreviewPins = isUnlocked ? 8 : 2;
     const previewCoords: Array<[number, number]> = [];
     let places = 0;
 
@@ -103,7 +110,7 @@ async function enrichMarketplacePackets(packets: Packet[], currentUserId?: strin
       const ms = markersByDay.get(d.id) || [];
       places += ms.length;
       for (const m of ms) {
-        if (previewCoords.length >= 8) break;
+        if (previewCoords.length >= maxPreviewPins) continue;
         const lng = parseFloat(String(m.lng));
         const lat = parseFloat(String(m.lat));
         if (!Number.isNaN(lng) && !Number.isNaN(lat) && (lng !== 0 || lat !== 0)) {
@@ -111,10 +118,6 @@ async function enrichMarketplacePackets(packets: Packet[], currentUserId?: strin
         }
       }
     }
-
-    const priceNum = parseFloat(packet.cost || "0") || 0;
-    const isPaid = priceNum > 0;
-    const isOwner = Boolean(currentUserId && packet.userId === currentUserId);
 
     return {
       id: packet.id,
@@ -131,7 +134,7 @@ async function enrichMarketplacePackets(packets: Packet[], currentUserId?: strin
       favoritesCount: favCountByPacket.get(pid) || 0,
       salesCount: salesCountByPacket.get(pid) || 0,
       isFavorited: userFavSet.has(pid),
-      isPurchased: isOwner || !isPaid || userPurchasedSet.has(pid),
+      isPurchased: isUnlocked,
       isOwner,
       createdAt: packet.createdAt,
       updatedAt: packet.updatedAt,
