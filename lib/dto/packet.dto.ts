@@ -192,6 +192,10 @@ export class PacketResponseDto {
   coverImgUrl: string;
   days?: number;
   places?: number;
+  shareCode?: string | null;
+  shareType?: string;
+  shareViews?: number;
+  previewCoords?: Array<[number, number]>;
 
   constructor(packet: any) {
     this.id = packet.id;
@@ -206,6 +210,10 @@ export class PacketResponseDto {
     this.itineraryDays = packet.itineraryDays;
     this.days = packet.days;
     this.places = packet.places;
+    this.shareCode = packet.shareCode;
+    this.shareType = packet.shareType;
+    this.shareViews = packet.shareViews;
+    this.previewCoords = packet.previewCoords;
   }
 }
 

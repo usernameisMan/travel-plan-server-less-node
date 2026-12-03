@@ -15,23 +15,73 @@ const router: Router = express.Router();
 // ─── SSE helper ───────────────────────────────────────────────────────────────
 type SSEEmitter = (data: object) => void;
 
+// ─── In-memory geocode cache (reduces Amap QPS hits & latency) ────────────────
+const geocodeCache = new Map<string, { lng: number; lat: number }>();
+const MAX_GEOCODE_CACHE = 500;
+
+// Node 18/20/22 compatible combined timeout + external AbortSignal helper
+function createRequestSignal(externalSignal?: AbortSignal, timeoutMs = 8000): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
 // ─── Gaode REST geocoding ──────────────────────────────────────────────────────
 async function gaodeGeocode(
   address: string,
-  amapKey: string
+  amapKey: string,
+  city?: string,
+  signal?: AbortSignal
 ): Promise<{ lng: number; lat: number } | null> {
+  const cacheKey = `${city || ""}::${address.trim()}`;
+  const cached = geocodeCache.get(cacheKey);
+  if (cached) return cached;
+
+  const { signal: reqSignal, cleanup } = createRequestSignal(signal, 8000);
   try {
+    const cityParam = city ? `&city=${encodeURIComponent(city)}` : "";
     const url = `https://restapi.amap.com/v3/geocode/geo?address=${encodeURIComponent(
       address
-    )}&key=${amapKey}&output=JSON`;
-    const resp = await fetch(url);
+    )}${cityParam}&key=${amapKey}&output=JSON`;
+    const resp = await fetch(url, { signal: reqSignal });
     const data = (await resp.json()) as any;
     if (data.status === "1" && data.geocodes?.length > 0) {
       const [lngStr, latStr] = (data.geocodes[0].location as string).split(",");
-      return { lng: parseFloat(lngStr), lat: parseFloat(latStr) };
+      const lng = parseFloat(lngStr);
+      const lat = parseFloat(latStr);
+      if (!Number.isNaN(lng) && !Number.isNaN(lat)) {
+        if (geocodeCache.size >= MAX_GEOCODE_CACHE) {
+          const firstKey = geocodeCache.keys().next().value;
+          if (firstKey !== undefined) geocodeCache.delete(firstKey);
+        }
+        const coords = { lng, lat };
+        geocodeCache.set(cacheKey, coords);
+        return coords;
+      }
     }
   } catch (err) {
     console.error("[AI] Gaode geocode error:", err);
+  } finally {
+    cleanup();
   }
   return null;
 }
@@ -44,8 +94,10 @@ async function gaodeDirection(
   destination: string,  // "lng,lat"
   mode: TransportMode,
   amapKey: string,
-  city?: string
+  city?: string,
+  signal?: AbortSignal
 ): Promise<{ distance: string; duration: string } | null> {
+  const { signal: reqSignal, cleanup } = createRequestSignal(signal, 8000);
   try {
     let url: string;
     if (mode === "driving") {
@@ -61,7 +113,7 @@ async function gaodeDirection(
       url = `https://restapi.amap.com/v3/direction/transit/integrated?origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(destination)}&key=${amapKey}${cityParam}&output=JSON`;
     }
 
-    const resp = await fetch(url);
+    const resp = await fetch(url, { signal: reqSignal });
     const data = (await resp.json()) as any;
 
     if (mode === "bicycling") {
@@ -74,20 +126,23 @@ async function gaodeDirection(
     } else if (mode === "transit") {
       const transit = data?.route?.transits?.[0];
       if (data.status === "1" && transit) {
-        const km = (parseInt(data.route.distance || "0") / 1000).toFixed(1);
-        const min = Math.ceil(parseInt(transit.duration || "0") / 60);
+        const distMeters = parseInt(transit.distance || data.route.distance || "0", 10);
+        const km = (distMeters / 1000).toFixed(1);
+        const min = Math.ceil(parseInt(transit.duration || "0", 10) / 60);
         return { distance: `${km}公里`, duration: `约${min}分钟` };
       }
     } else {
       const path = data?.route?.paths?.[0];
       if (data.status === "1" && path) {
-        const km = (parseInt(path.distance || "0") / 1000).toFixed(1);
-        const min = Math.ceil(parseInt(path.duration || "0") / 60);
+        const km = (parseInt(path.distance || "0", 10) / 1000).toFixed(1);
+        const min = Math.ceil(parseInt(path.duration || "0", 10) / 60);
         return { distance: `${km}公里`, duration: `约${min}分钟` };
       }
     }
   } catch (err) {
     console.error("[AI] Gaode direction error:", err);
+  } finally {
+    cleanup();
   }
   return null;
 }
@@ -197,19 +252,38 @@ function gcj02ToWgs84(lng: number, lat: number): [number, number] {
   return [lng * 2 - (lng + dLng), lat * 2 - (lat + dLat)];
 }
 
+// ─── Concurrency helper (prevents tripping Amap 3 QPS limit) ──────────────────
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 // ─── Tool-calling agent loop with SSE streaming ────────────────────────────────
 async function runAgentLoop(
   model: ChatOpenAI,
   messages: BaseMessage[],
   amapKey: string | undefined,
-  emit: SSEEmitter
+  emit: SSEEmitter,
+  signal: AbortSignal
 ): Promise<void> {
   let capturedRoute: any = null;
 
   const geocodeTool = tool(
-    async ({ address }: { address: string }) => {
+    async ({ address, city }: { address: string; city?: string }) => {
       if (!amapKey) return JSON.stringify({ error: "AMAP_MAPS_API_KEY 未配置" });
-      const result = await gaodeGeocode(address, amapKey);
+      const result = await gaodeGeocode(address, amapKey, city, signal);
       if (!result) return JSON.stringify({ error: `无法解析地址: ${address}` });
       return JSON.stringify({ lng: result.lng, lat: result.lat, coordSystem: "GCJ-02" });
     },
@@ -218,6 +292,7 @@ async function runAgentLoop(
       description: "调用高德地图 REST API 将地址转为 GCJ-02 坐标。提交路线前必须对每个地点调用此工具。",
       schema: z.object({
         address: z.string().describe("地点完整名称，中文或英文"),
+        city: z.string().optional().describe("所在城市名（如 '成都'、'北京'），强烈建议填写以避免同名地点定位偏差"),
       }),
     }
   );
@@ -235,7 +310,7 @@ async function runAgentLoop(
       city?: string;
     }) => {
       if (!amapKey) return JSON.stringify({ error: "AMAP_MAPS_API_KEY 未配置" });
-      const result = await gaodeDirection(origin, destination, mode, amapKey, city);
+      const result = await gaodeDirection(origin, destination, mode, amapKey, city, signal);
       if (!result) return JSON.stringify({ error: `路径规划失败: ${origin} → ${destination}` });
       return JSON.stringify(result);
     },
@@ -295,13 +370,15 @@ async function runAgentLoop(
   const MAX_NUDGES = 2;
 
   for (let i = 0; i < MAX_ITER; i++) {
+    if (signal.aborted) return;
+
     // Tell the user the LLM is thinking
     emit({
       type: "stage",
       message: i === 0 ? "🧠 正在理解需求并规划行程…" : "🧠 正在分析工具返回结果…",
     });
 
-    const response = await modelWithTools.invoke(loopMessages);
+    const response = await modelWithTools.invoke(loopMessages, { signal });
     loopMessages.push(response);
 
     const toolCalls: any[] = response.tool_calls ?? [];
@@ -347,32 +424,35 @@ async function runAgentLoop(
       emit({ type: "stage", message: "📋 整理并提交完整路线…" });
     }
 
-    // Execute all tool calls in parallel (geocoding & directions benefit greatly)
-    const toolResults = await Promise.all(
-      toolCalls.map(async (tc) => {
-        if (tc.name === "gaode_geocode") {
-          emit({ type: "progress", message: `📍 ${tc.args?.address ?? "..."}` });
-        }
+    // Execute tool calls with bounded concurrency (2) to respect Amap QPS limits
+    const toolResults = await mapWithConcurrency(toolCalls, 2, async (tc) => {
+      if (signal.aborted) return { tc, result: "请求已取消", succeeded: false };
+      if (tc.name === "gaode_geocode") {
+        emit({ type: "progress", message: `📍 ${tc.args?.address ?? "..."}` });
+      }
 
-        const matched: any = tools.find((t: any) => t.name === tc.name);
-        let result: string;
-        if (matched) {
-          try {
-            const raw = await matched.invoke(tc.args);
-            result = typeof raw === "string" ? raw : JSON.stringify(raw);
-          } catch (err: any) {
-            result = `工具调用失败: ${err?.message ?? err}`;
-          }
-        } else {
-          result = `未知工具: ${tc.name}`;
+      const matched: any = tools.find((t: any) => t.name === tc.name);
+      let result: string;
+      let succeeded = false;
+      if (matched) {
+        try {
+          const raw = await matched.invoke(tc.args);
+          result = typeof raw === "string" ? raw : JSON.stringify(raw);
+          succeeded = true;
+        } catch (err: any) {
+          result = `工具调用失败: ${err?.message ?? err}`;
         }
-        return { tc, result };
-      })
-    );
+      } else {
+        result = `未知工具: ${tc.name}`;
+      }
+      return { tc, result, succeeded };
+    });
+
+    if (signal.aborted) return;
 
     // Push ToolMessages in original order (LLM requires matched tool_call_id order)
     let routeSubmittedThisIter = false;
-    for (const { tc, result } of toolResults) {
+    for (const { tc, result, succeeded } of toolResults) {
       loopMessages.push(
         new ToolMessage({
           content: result,
@@ -380,14 +460,18 @@ async function runAgentLoop(
           name: tc.name,
         })
       );
-      if (tc.name === "submit_travel_route") routeSubmittedThisIter = true;
+      // Only finish the loop if submit_travel_route actually succeeded and captured a route
+      if (tc.name === "submit_travel_route" && succeeded && capturedRoute !== null) {
+        routeSubmittedThisIter = true;
+      }
     }
 
     // Stream the final summary after route is submitted
     if (routeSubmittedThisIter) {
       emit({ type: "stage", message: "✍️ 正在生成行程总结…" });
-      const stream = await model.stream(loopMessages);
+      const stream = await model.stream(loopMessages, { signal });
       for await (const chunk of stream) {
+        if (signal.aborted) return;
         const text = typeof chunk.content === "string" ? chunk.content : "";
         if (text) emit({ type: "text", content: text });
       }
@@ -396,10 +480,13 @@ async function runAgentLoop(
     }
   }
 
+  if (signal.aborted) return;
+
   // MAX_ITER fallback
   emit({ type: "stage", message: "✍️ 正在生成回复…" });
-  const stream = await model.stream(loopMessages);
+  const stream = await model.stream(loopMessages, { signal });
   for await (const chunk of stream) {
+    if (signal.aborted) return;
     const text = typeof chunk.content === "string" ? chunk.content : "";
     if (text) emit({ type: "text", content: text });
   }
@@ -414,16 +501,30 @@ router.post("/chat", async (req: Request, res: Response) => {
   res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders();
 
-  const emit: SSEEmitter = (data) => {
+  const abortController = new AbortController();
+  // Listen on `res` (NOT `req`): `req` fires 'close' once the request body is read,
+  // whereas `res` fires 'close' only when the client disconnects before res.end().
+  res.on("close", () => {
     if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
+  const emit: SSEEmitter = (data) => {
+    if (!res.writableEnded && !abortController.signal.aborted) {
       res.write(`data: ${JSON.stringify(data)}\n\n`);
     }
   };
 
   try {
     type MsgContentPart = { type: string; [key: string]: unknown };
-    const { messages } = req.body as {
+    const { messages, currentItinerary } = req.body as {
       messages: Array<{ role: "user" | "assistant"; content: string | MsgContentPart[] }>;
+      currentItinerary?: Array<{
+        dayText?: string;
+        description?: string;
+        markers?: Array<{ title?: string; type?: string; description?: string }>;
+      }>;
     };
 
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -447,30 +548,58 @@ router.post("/chat", async (req: Request, res: Response) => {
         : undefined,
     });
 
+    // Build context-aware system prompt if the user already has a trip on the canvas
+    let systemContent = SYSTEM_PROMPT;
+    if (Array.isArray(currentItinerary) && currentItinerary.length > 0) {
+      const hasAnyStops = currentItinerary.some((d) => Array.isArray(d.markers) && d.markers.length > 0);
+      if (hasAnyStops) {
+        const summary = currentItinerary
+          .map((day, idx) => {
+            const stops = (day.markers || [])
+              .map((m, mi) => `  ${mi + 1}. ${m.title || "未命名地点"} (${m.type || "scenic"})${m.description ? ` - ${m.description}` : ""}`)
+              .join("\n");
+            return `第${idx + 1}天 ${day.dayText || ""}${day.description ? `（${day.description}）` : ""}:\n${stops || "  （暂无地点）"}`;
+          })
+          .join("\n");
+        systemContent += `\n\n【用户当前画布上的已有行程参考】\n${summary}\n\n如果用户要求「修改/优化/替换/补充当前行程的某一天或某个景点」，请基于上述已有行程做局部调整（保留未修改的天和地点，并对需要更新或新增的地点调用 gaode_geocode 获取坐标后完整提交）。`;
+      }
+    }
+
     const langchainMessages: BaseMessage[] = [
-      new SystemMessage(SYSTEM_PROMPT),
+      new SystemMessage(systemContent),
       ...messages.map((m) => {
         if (m.role === "user") {
           return new HumanMessage(
             typeof m.content === "string"
               ? m.content
-              : { content: m.content as any }
+              : Array.isArray(m.content)
+              ? { content: m.content as any }
+              : String(m.content ?? "")
           );
         }
         const text =
           typeof m.content === "string"
             ? m.content
-            : ((m.content.find((p) => p.type === "text") as any)?.text ?? "");
+            : Array.isArray(m.content)
+            ? ((m.content.find((p) => p.type === "text") as any)?.text ?? "")
+            : String(m.content ?? "");
         return new AIMessage(text);
       }),
     ];
 
-    await runAgentLoop(model, langchainMessages, process.env.AMAP_MAPS_API_KEY, emit);
+    await runAgentLoop(
+      model,
+      langchainMessages,
+      process.env.AMAP_MAPS_API_KEY,
+      emit,
+      abortController.signal
+    );
 
     emit({ type: "done" });
   } catch (error: any) {
+    if (abortController.signal.aborted) return;
     console.error("[AI] chat error:", error);
-    emit({ type: "error", status: 500, message: error?.message ?? "未知错误" });
+    emit({ type: "error", status: 500, message: "AI 服务暂时异常，请稍后重试" });
   } finally {
     if (!res.writableEnded) res.end();
   }

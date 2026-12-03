@@ -35,22 +35,38 @@ export const AppDataSource = new DataSource({
   ssl: process.env.NODE_ENV === "production" ? { rejectUnauthorized: false } : false,
 });
 
-// Initialize data source with retry logic (handles Neon cold-start delays)
-export const initializeDatabase = async (retries = 5, delayMs = 2000) => {
+// Initialize data source with singleton promise lock + retry logic (handles Neon cold-start delays)
+let initPromise: Promise<void> | null = null;
+
+export const initializeDatabase = async (retries = 5, delayMs = 2000): Promise<void> => {
   if (AppDataSource.isInitialized) return;
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    try {
-      await AppDataSource.initialize();
-      console.log("Database connection initialized successfully");
-      return;
-    } catch (error) {
-      lastError = error;
-      console.error(`Database init attempt ${attempt}/${retries} failed:`, error);
-      if (attempt < retries) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      try {
+        if (!AppDataSource.isInitialized) {
+          await AppDataSource.initialize();
+        }
+        console.log("Database connection initialized successfully");
+        return;
+      } catch (error) {
+        lastError = error;
+        console.error(`Database init attempt ${attempt}/${retries} failed:`, error);
+        if (attempt < retries) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
       }
     }
+    throw lastError;
+  })();
+
+  try {
+    await initPromise;
+  } finally {
+    if (!AppDataSource.isInitialized) {
+      initPromise = null;
+    }
   }
-  throw lastError;
 }; 

@@ -28,34 +28,17 @@ export const checkJwt = auth({
   tokenSigningAlg: "RS256",
 });
 
-// Middleware to extract user information from JWT
+// Middleware to extract user information from verified JWT claims (avoids per-request /userinfo latency)
 export const extractUser = async (req: Request, res: any, next: any) => {
   try {
     if (req.auth?.payload) {
-      const accessToken = req.headers.authorization?.split(" ")[1];
-      let userInfo: { [key: string]: any } = {};
-
-      try {
-        const response = await fetch(
-          "https://dev-jm3p0fl7ukqun2o5.us.auth0.com/userinfo",
-          {
-            headers: { Authorization: `Bearer ${accessToken}` },
-          }
-        );
-        if (response.ok) {
-          userInfo = await response.json() as { [key: string]: any };
-        }
-      } catch (fetchError) {
-        // Fall back to JWT claims only if userinfo fetch fails (cold start, rate limit, etc.)
-        console.warn("Auth0 userinfo fetch failed, using JWT claims only:", fetchError);
-      }
-
+      const payload = req.auth.payload as Record<string, any>;
       req.user = {
-        sub: req.auth.payload.sub as string,
-        email: userInfo.email as string,
-        nickname: userInfo.nickname as string,
-        ...req.auth.payload,
-        ...userInfo,
+        sub: payload.sub as string,
+        email: payload.email as string | undefined,
+        name: (payload.name || payload.nickname) as string | undefined,
+        nickname: payload.nickname as string | undefined,
+        ...payload,
       };
     }
     next();
@@ -66,8 +49,18 @@ export const extractUser = async (req: Request, res: any, next: any) => {
 
 // Error handling middleware
 export const handleAuthError = (err: any, req: any, res: any, next: any) => {
-  if (err.name === "UnauthorizedError") {
-    return res.status(401).json({ message: "Invalid token" });
+  if (
+    err?.status === 401 ||
+    err?.status === 403 ||
+    err?.name === "UnauthorizedError" ||
+    err?.name === "InvalidTokenError" ||
+    err?.name === "InvalidRequestError" ||
+    err?.name === "InsufficientScopeError"
+  ) {
+    return res.status(err.status || 401).json({
+      success: false,
+      message: err.message || "Invalid or missing authentication token",
+    });
   }
   next(err);
 };

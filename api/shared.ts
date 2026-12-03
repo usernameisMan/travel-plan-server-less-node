@@ -49,10 +49,16 @@ router.get("/:shareCode", async (req: Request, res: Response) => {
 
     // For free sharing, return complete content
     if (packet.shareType === "free") {
-      // Get complete itinerary data
+      // Get complete itinerary data sorted properly (sortOrder, then numeric dayNumber)
       const itineraryDays = await itineraryDayRepository.find({
         where: { packetId: packet.id.toString() },
-        order: { dayNumber: "ASC" },
+        order: { sortOrder: "ASC" },
+      });
+      itineraryDays.sort((a, b) => {
+        if ((a.sortOrder ?? 0) !== (b.sortOrder ?? 0)) {
+          return (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+        }
+        return (parseInt(a.dayNumber || "0", 10) || 0) - (parseInt(b.dayNumber || "0", 10) || 0);
       });
 
       // Get all markers for these itinerary days
@@ -72,20 +78,26 @@ router.get("/:shareCode", async (req: Request, res: Response) => {
       // Attach itinerary data to packet
       packet.itineraryDays = itineraryDays;
 
-      // Increment view count
+      // Atomically increment view count
+      await packetRepository.increment({ id: packet.id }, "shareViews", 1);
       packet.shareViews = (packet.shareViews || 0) + 1;
-      await packetRepository.save(packet);
 
-      // Log the access
-      const accessLog = shareAccessRepository.create({
-        packetId: packet.id,
-        shareCode: shareCode,
-        visitorIp: req.ip || req.socket.remoteAddress || null,
-        visitorUserId: req.user?.sub || null, // Will be null for unauthenticated users
-        accessType: "view",
-        userAgent: req.headers["user-agent"] || null,
-      });
-      await shareAccessRepository.save(accessLog);
+      // Log the access safely (never fail the response if IP format or logging fails)
+      try {
+        const rawIp = (req.ip || req.socket.remoteAddress || "").split(",")[0].trim();
+        const validIp = /^[0-9a-fA-F:.]+$/.test(rawIp) ? rawIp : null;
+        const accessLog = shareAccessRepository.create({
+          packetId: packet.id,
+          shareCode: shareCode,
+          visitorIp: validIp,
+          visitorUserId: null,
+          accessType: "view",
+          userAgent: req.headers["user-agent"] || null,
+        });
+        await shareAccessRepository.save(accessLog);
+      } catch (logErr) {
+        console.warn("Failed to log share access:", logErr);
+      }
 
       return res.json(
         new SharedContentResponseDto(

@@ -137,50 +137,25 @@ function formatResponseLog(req: Request, res: Response, responseBody: any, respo
   }, null, 2);
 }
 
-// Logging middleware
+// Lightweight request/response logging middleware (avoids double logging & multi-MB payload cloning)
 export const requestLoggingMiddleware = (req: Request, res: Response, next: NextFunction) => {
   const startTime = Date.now();
-  
-  // Log request
-  console.log('🚀 REQUEST:', formatRequestLog(req));
-  
-  // Save original res.json method
-  const originalJson = res.json;
-  
-  // Override res.json method to capture response body
-  res.json = function(body: any) {
+
+  res.on('finish', () => {
     const responseTime = Date.now() - startTime;
-    
-    // Log response
-    console.log('📤 RESPONSE:', formatResponseLog(req, res, body, responseTime));
-    
-    // Call original json method
-    return originalJson.call(this, body);
-  };
-  
-  // Override res.send method to capture response body
-  const originalSend = res.send;
-  res.send = function(body: any) {
-    const responseTime = Date.now() - startTime;
-    
-    // Try to parse JSON response
-    let parsedBody = body;
-    try {
-      if (typeof body === 'string') {
-        parsedBody = JSON.parse(body);
-      }
-    } catch (e) {
-      // If not JSON, keep as is
-      parsedBody = body;
-    }
-    
-    // Log response
-    console.log('📤 RESPONSE:', formatResponseLog(req, res, parsedBody, responseTime));
-    
-    // Call original send method
-    return originalSend.call(this, body);
-  };
-  
+    console.log(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: 'HTTP',
+        method: req.method,
+        url: req.originalUrl || req.url,
+        statusCode: res.statusCode,
+        responseTime: `${responseTime}ms`,
+        userId: req.user?.sub || 'unauthenticated',
+      })
+    );
+  });
+
   next();
 };
 
