@@ -42,8 +42,22 @@ app.use((req, res, next) => {
 
 app.get("/", (req, res) => res.send("Express on Vercel with TypeORM!"));
 
+// Ensure database is initialized before handling DB-backed routes (prevents cold-start 500s)
+const ensureDbReady: express.RequestHandler = async (_req, res, next) => {
+  try {
+    await initializeDatabase(3, 1500);
+    next();
+  } catch (error) {
+    console.error("Database unavailable:", error);
+    res.status(503).json({
+      success: false,
+      message: "Database temporarily unavailable, please retry",
+    });
+  }
+};
+
 // Register shared routes (no authentication required)
-app.use("/api/shared", sharedRouter);
+app.use("/api/shared", ensureDbReady, sharedRouter);
 
 // Apply Auth0 middleware to authenticated routes
 app.use(checkJwt);
@@ -52,7 +66,6 @@ app.use(handleAuthError);
 
 // Example route: demonstrate how to get user ID
 app.get("/user/profile", (req, res) => {
-  // Now you can access user information through req.user
   const userId = req.user?.sub;
   const userEmail = req.user?.email;
   const userName = req.user?.name;
@@ -62,12 +75,11 @@ app.get("/user/profile", (req, res) => {
     userId,
     userEmail,
     userName,
-    fullUser: req.user,
   });
 });
 
 // Register packets routes (authentication required)
-app.use("/api/packets", packetsRouter);
+app.use("/api/packets", ensureDbReady, packetsRouter);
 
 // Register AI routes (authentication required)
 app.use("/api/ai", aiRouter);
@@ -75,6 +87,17 @@ app.use("/api/ai", aiRouter);
 // Error logging middleware - must be after all routes
 app.use(errorLoggingMiddleware);
 
-app.listen(3000, () => console.log("Server ready on port 3000 with TypeORM."));
+// Final JSON error fallback
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (res.headersSent) return;
+  res.status(err?.status || 500).json({
+    success: false,
+    message: err?.status && err.status < 500 ? err.message : "Internal server error",
+  });
+});
+
+if (!process.env.VERCEL && require.main === module) {
+  app.listen(3000, () => console.log("Server ready on port 3000 with TypeORM."));
+}
 
 export default app;

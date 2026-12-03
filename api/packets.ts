@@ -19,6 +19,7 @@ import {
 } from "../lib/dto/itinerary.dto";
 import { validationMiddleware } from "./middleware/validation";
 import { v4 as uuidV4 } from "uuid";
+import * as crypto from "crypto";
 import * as _ from "lodash";
 import { In } from "typeorm";
 import { PacketShareAccess } from "../lib/entities/PacketShareAccess";
@@ -29,6 +30,20 @@ import {
 } from "../lib/dto/share.dto";
 
 const router: ExpressRouter = Router();
+
+function parsePacketId(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function sortDays<T extends { sortOrder?: number | null; dayNumber?: string | null }>(days: T[]): T[] {
+  return [...days].sort((a, b) => {
+    const orderDiff = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+    if (orderDiff !== 0) return orderDiff;
+    return (parseInt(a.dayNumber || "0", 10) || 0) - (parseInt(b.dayNumber || "0", 10) || 0);
+  });
+}
 
 // GET /api/packets - Get all packets for current user
 router.get("/", async (req: Request, res: Response) => {
@@ -121,21 +136,35 @@ router.get("/", async (req: Request, res: Response) => {
       return acc;
     }, {} as Record<string, typeof markers>);
 
-    // Calculate days and places for each packet
+    // Calculate days, places, and preview coordinates for each packet
     const packetsWithStats = userPackets.map((packet) => {
       const packetIdStr = packet.id.toString();
-      const days = itineraryDaysByPacketId[packetIdStr]?.length || 0;
-      
-      // Calculate total places (markers) across all days
-      const dayIdsForPacket = itineraryDaysByPacketId[packetIdStr]?.map((day) => day.id) || [];
-      const places = dayIdsForPacket.reduce((total, dayId) => {
-        return total + (markersByDayId[dayId]?.length || 0);
-      }, 0);
+      const packetDays = sortDays(itineraryDaysByPacketId[packetIdStr] || []);
+      const days = packetDays.length;
+
+      const previewCoords: Array<[number, number]> = [];
+      let places = 0;
+
+      for (const day of packetDays) {
+        const dayMarkers = (markersByDayId[day.id] || []).sort(
+          (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
+        );
+        places += dayMarkers.length;
+        for (const m of dayMarkers) {
+          if (previewCoords.length >= 8) break;
+          const lng = parseFloat(String(m.lng));
+          const lat = parseFloat(String(m.lat));
+          if (!Number.isNaN(lng) && !Number.isNaN(lat) && (lng !== 0 || lat !== 0)) {
+            previewCoords.push([lng, lat]);
+          }
+        }
+      }
 
       return {
         ...packet,
         days,
         places,
+        previewCoords,
       };
     });
 
@@ -167,7 +196,7 @@ router.get("/", async (req: Request, res: Response) => {
 router.get("/:id", async (req: Request, res: Response) => {
   try {
     const userId = req.user?.sub;
-    const packetId = parseInt(req.params.id);
+    const packetId = parsePacketId(req.params.id);
 
     if (!userId) {
       return res
@@ -175,7 +204,7 @@ router.get("/:id", async (req: Request, res: Response) => {
         .json(new PacketErrorResponseDto("User not authenticated"));
     }
 
-    if (isNaN(packetId)) {
+    if (packetId === null) {
       return res
         .status(400)
         .json(new PacketErrorResponseDto("Invalid packet ID"));
@@ -190,28 +219,31 @@ router.get("/:id", async (req: Request, res: Response) => {
       where: { id: packetId, userId },
     });
 
-    const itineraryDays = await itineraryDayRepository.find({
-      where: { packetId: packetId.toString() },
-    });
-    const itineraryDaysIds = itineraryDays.map((day) => day.id);
-
-    const markers = await markerRepository.find({
-      where: { dayId: In(itineraryDaysIds) },
-    });
-
     if (!userPacket) {
       return res
         .status(404)
         .json(new PacketErrorResponseDto("Packet not found or access denied"));
     }
 
+    const rawDays = await itineraryDayRepository.find({
+      where: { packetId: packetId.toString() },
+      order: { sortOrder: "ASC" },
+    });
+    const itineraryDays = sortDays(rawDays);
+    const itineraryDaysIds = itineraryDays.map((day) => day.id);
 
-    userPacket.itineraryDays = itineraryDays.map((itineraryDay)=> {
-      return {
-        ...itineraryDay,
-        markers: markers.filter((marker) => marker.dayId === itineraryDay.id),
-      }
-    })
+    const markers =
+      itineraryDaysIds.length > 0
+        ? await markerRepository.find({
+            where: { dayId: In(itineraryDaysIds) },
+            order: { sortOrder: "ASC" },
+          })
+        : [];
+
+    userPacket.itineraryDays = itineraryDays.map((itineraryDay) => ({
+      ...itineraryDay,
+      markers: markers.filter((marker) => marker.dayId === itineraryDay.id),
+    }));
 
     res.json(
       new PacketSingleResponseDto(
@@ -245,21 +277,23 @@ router.post(
           .json(new PacketErrorResponseDto("User not authenticated"));
       }
 
-      const { name, description, cost, currencyCode, itineraryDays } = req.body;
+      const { name, description, cost, currencyCode, coverImgUrl, isPublic, itineraryDays = [] } = req.body;
 
       const allMarker: any[] = [];
 
-      const itineraryDaysInfo = itineraryDays.map((day: ItineraryDayDto) => {
+      const itineraryDaysInfo = (itineraryDays as ItineraryDayDto[]).map((day: ItineraryDayDto) => {
         const dayId = uuidV4();
         day.markers?.forEach((marker: MarkerDto, index: number) => {
           allMarker.push({
-            ...marker,
-            dayId: dayId,
-            sortOrder: index,
             id: uuidV4(),
+            title: marker.title,
+            description: marker.description || null,
+            type: marker.type,
+            lng: marker.location?.lng,
+            lat: marker.location?.lat,
+            dayId,
+            sortOrder: index,
             userId,
-            lng: marker.location.lng,
-            lat: marker.location.lat,
           });
         });
 
@@ -267,50 +301,63 @@ router.post(
           id: dayId,
           day: day.day,
           dayText: day.dayText,
-          description: day.description,
+          description: day.description || null,
         };
       });
 
-      const packetRepository = AppDataSource.getRepository(Packet);
+      const queryRunner = AppDataSource.createQueryRunner();
+      await queryRunner.connect();
+      await queryRunner.startTransaction();
 
-      // create new packet
-      const newPacket = packetRepository.create({
-        name,
-        userId,
-        description: description || null,
-        cost: cost || null,
-        currencyCode: currencyCode || "USD",
-      });
+      let savedPacket: Packet;
+      try {
+        const packetRepository = queryRunner.manager.getRepository(Packet);
+        const itineraryDayRepository = queryRunner.manager.getRepository(ItineraryDay);
+        const markerRepository = queryRunner.manager.getRepository(Marker);
 
-      const savedPacket = await packetRepository.save(newPacket);
+        const newPacket = packetRepository.create({
+          name,
+          userId,
+          description: description || null,
+          cost: cost ?? null,
+          currencyCode: currencyCode || "USD",
+          coverImgUrl: coverImgUrl || null,
+          isPublic: typeof isPublic === "boolean" ? isPublic : false,
+        });
 
-      if (!_.isEmpty(itineraryDaysInfo)) {
-        const itineraryDayRepository =
-          AppDataSource.getRepository(ItineraryDay);
-        const itineraryDays = itineraryDayRepository.create(
-          itineraryDaysInfo.map((day: ItineraryDayDto, index: number) => {
-            return {
-              ...day,
-              name:day.dayText,
+        savedPacket = await packetRepository.save(newPacket);
+
+        if (!_.isEmpty(itineraryDaysInfo)) {
+          const daysToSave = itineraryDayRepository.create(
+            itineraryDaysInfo.map((day: any, index: number) => ({
+              id: day.id,
+              name: day.dayText || `Day ${index + 1}`,
               dayNumber: (index + 1).toString(),
               sortOrder: index,
+              description: day.description,
               packetId: savedPacket.id.toString(),
-            };
-          })
-        );
-        await itineraryDayRepository.save(itineraryDays);
-      }
+            }))
+          );
+          await itineraryDayRepository.save(daysToSave);
+        }
 
-      if (!_.isEmpty(allMarker)) {
-        const markerRepository = AppDataSource.getRepository(Marker);
-        const markers = markerRepository.create(allMarker.map((marker: any) => {
-          return {
-            ...marker,
-            packetId: savedPacket.id.toString(),
-            userId,
-          };
-        }));
-        await markerRepository.save(markers);
+        if (!_.isEmpty(allMarker)) {
+          const markersToSave = markerRepository.create(
+            allMarker.map((marker: any) => ({
+              ...marker,
+              packetId: savedPacket.id.toString(),
+              userId,
+            }))
+          );
+          await markerRepository.save(markersToSave);
+        }
+
+        await queryRunner.commitTransaction();
+      } catch (txError) {
+        await queryRunner.rollbackTransaction();
+        throw txError;
+      } finally {
+        await queryRunner.release();
       }
 
       res
@@ -335,15 +382,152 @@ router.post(
   }
 );
 
+// POST /api/packets/clone/:shareCode - Fork/Clone a shared packet into current user's trips
+router.post("/clone/:shareCode", async (req: Request, res: Response) => {
+  try {
+    const userId = req.user?.sub;
+    const { shareCode } = req.params;
+
+    if (!userId) {
+      return res
+        .status(401)
+        .json(new PacketErrorResponseDto("User not authenticated"));
+    }
+
+    if (!shareCode) {
+      return res
+        .status(400)
+        .json(new PacketErrorResponseDto("Share code is required"));
+    }
+
+    const packetRepository = AppDataSource.getRepository(Packet);
+    const sourcePacket = await packetRepository.findOne({
+      where: { shareCode },
+    });
+
+    if (!sourcePacket || sourcePacket.shareType === "private") {
+      return res
+        .status(404)
+        .json(new PacketErrorResponseDto("Shared plan not found"));
+    }
+
+    const itineraryDayRepository = AppDataSource.getRepository(ItineraryDay);
+    const markerRepository = AppDataSource.getRepository(Marker);
+
+    const sourceDays = sortDays(
+      await itineraryDayRepository.find({
+        where: { packetId: sourcePacket.id.toString() },
+        order: { sortOrder: "ASC" },
+      })
+    );
+    const sourceDayIds = sourceDays.map((d) => d.id);
+    const sourceMarkers =
+      sourceDayIds.length > 0
+        ? await markerRepository.find({
+            where: { dayId: In(sourceDayIds) },
+            order: { sortOrder: "ASC" },
+          })
+        : [];
+
+    const queryRunner = AppDataSource.createQueryRunner();
+    await queryRunner.connect();
+    await queryRunner.startTransaction();
+
+    let clonedPacket: Packet;
+    try {
+      const txPacketRepo = queryRunner.manager.getRepository(Packet);
+      const txDayRepo = queryRunner.manager.getRepository(ItineraryDay);
+      const txMarkerRepo = queryRunner.manager.getRepository(Marker);
+
+      clonedPacket = await txPacketRepo.save(
+        txPacketRepo.create({
+          name: `${sourcePacket.name} (Copy)`,
+          userId,
+          description: sourcePacket.description,
+          cost: sourcePacket.cost,
+          currencyCode: sourcePacket.currencyCode || "USD",
+          coverImgUrl: sourcePacket.coverImgUrl,
+          isPublic: false,
+          shareType: "private",
+          shareCode: null,
+          shareViews: 0,
+        })
+      );
+
+      const newDays: ItineraryDay[] = [];
+      const newMarkers: Marker[] = [];
+
+      sourceDays.forEach((day, dayIndex) => {
+        const newDayId = uuidV4();
+        newDays.push(
+          txDayRepo.create({
+            id: newDayId,
+            name: day.name,
+            dayNumber: (dayIndex + 1).toString(),
+            sortOrder: dayIndex,
+            description: day.description,
+            packetId: clonedPacket.id.toString(),
+          })
+        );
+
+        const dayMarkers = sourceMarkers.filter((m) => m.dayId === day.id);
+        dayMarkers.forEach((marker, markerIndex) => {
+          newMarkers.push(
+            txMarkerRepo.create({
+              id: uuidV4(),
+              title: marker.title,
+              description: marker.description,
+              type: marker.type,
+              lng: marker.lng,
+              lat: marker.lat,
+              sortOrder: markerIndex,
+              dayId: newDayId,
+              packetId: clonedPacket.id.toString(),
+              userId,
+            })
+          );
+        });
+      });
+
+      if (newDays.length > 0) await txDayRepo.save(newDays);
+      if (newMarkers.length > 0) await txMarkerRepo.save(newMarkers);
+
+      await queryRunner.commitTransaction();
+    } catch (txError) {
+      await queryRunner.rollbackTransaction();
+      throw txError;
+    } finally {
+      await queryRunner.release();
+    }
+
+    res.status(201).json(
+      new PacketSingleResponseDto(
+        clonedPacket,
+        "Shared plan cloned to your trips successfully"
+      )
+    );
+  } catch (error) {
+    console.error("Error cloning shared packet:", error);
+    res
+      .status(500)
+      .json(
+        new PacketErrorResponseDto(
+          "Internal server error",
+          process.env.NODE_ENV === "development" ? error : undefined
+        )
+      );
+  }
+});
+
 // PUT /api/packets/:id - Update packet
 router.put(
   "/:id",
-  validationMiddleware(UpdatePacketWithItineraryDto), // 使用 UpdatePacketWithItineraryDto 因为需要完整的数据结构包括 itineraryDays
+  validationMiddleware(UpdatePacketWithItineraryDto),
   async (req: Request, res: Response) => {
     try {
       const userId = req.user?.sub;
-      const packetId = parseInt(req.params.id);
-      const { name, description, cost, currencyCode, itineraryDays } = req.body;
+      const packetId = parsePacketId(req.params.id);
+      const { name, description, cost, currencyCode, coverImgUrl, isPublic, itineraryDays = [] } = req.body;
 
       if (!userId) {
         return res
@@ -351,7 +535,7 @@ router.put(
           .json(new PacketErrorResponseDto("User not authenticated"));
       }
 
-      if (isNaN(packetId)) {
+      if (packetId === null) {
         return res
           .status(400)
           .json(new PacketErrorResponseDto("Invalid packet ID"));
@@ -385,45 +569,56 @@ router.put(
         Object.assign(existingPacket, {
           name,
           description: description || null,
-          cost: cost || null,
+          cost: cost ?? null,
           currencyCode: currencyCode || "USD",
+          ...(coverImgUrl !== undefined ? { coverImgUrl } : {}),
+          ...(typeof isPublic === "boolean" ? { isPublic } : {}),
         });
         const updatedPacket = await packetRepository.save(existingPacket);
 
-        // 3. Get existing itinerary days and markers for this packet
+        // 3. Get existing itinerary days and markers owned by this packet
         const existingItineraryDays = await itineraryDayRepository.find({
           where: { packetId: packetId.toString() },
         });
+        const existingDayMap = new Map(existingItineraryDays.map((day) => [day.id, day]));
         const existingItineraryDayIds = existingItineraryDays.map((day) => day.id);
-        const existingMarkers = await markerRepository.find({
-          where: { dayId: In(existingItineraryDayIds) },
-        });
+        const existingMarkers =
+          existingItineraryDayIds.length > 0
+            ? await markerRepository.find({
+                where: { dayId: In(existingItineraryDayIds) },
+              })
+            : [];
+        const existingMarkerMap = new Map(existingMarkers.map((marker) => [marker.id, marker]));
 
-        // 4. Process itinerary days and markers
+        // 4. Process itinerary days and markers (IDOR protection: only reuse IDs owned by this packet)
         const allMarkers: any[] = [];
         const processedItineraryDays: any[] = [];
-        const incomingItineraryDayIds: string[] = [];
-        const incomingMarkerIds: string[] = [];
+        const incomingItineraryDayIds = new Set<string>();
+        const incomingMarkerIds = new Set<string>();
 
-        itineraryDays.forEach((day: ItineraryDayDto, dayIndex: number) => {
-          // Generate new ID if not provided
-          const dayId = day.id || uuidV4();
-          incomingItineraryDayIds.push(dayId);
+        (itineraryDays as ItineraryDayDto[]).forEach((day: ItineraryDayDto, dayIndex: number) => {
+          const dayId =
+            day.id && existingDayMap.has(day.id) && !incomingItineraryDayIds.has(day.id)
+              ? day.id
+              : uuidV4();
+          incomingItineraryDayIds.add(dayId);
 
-          // Process markers for this day
           day.markers?.forEach((marker: MarkerDto, markerIndex: number) => {
-            const markerId = marker.id || uuidV4();
-            incomingMarkerIds.push(markerId);
+            const markerId =
+              marker.id && existingMarkerMap.has(marker.id) && !incomingMarkerIds.has(marker.id)
+                ? marker.id
+                : uuidV4();
+            incomingMarkerIds.add(markerId);
 
             allMarkers.push({
               id: markerId,
               title: marker.title,
-              description: marker.description,
+              description: marker.description || null,
               type: marker.type,
-              lng: marker.location.lng,
-              lat: marker.location.lat,
+              lng: marker.location?.lng,
+              lat: marker.location?.lat,
               sortOrder: markerIndex,
-              dayId: dayId,
+              dayId,
               packetId: packetId.toString(),
               userId,
             });
@@ -431,17 +626,17 @@ router.put(
 
           processedItineraryDays.push({
             id: dayId,
-            name: day.dayText || (day as any).name, // 兼容前端传入的 dayText 和从 GET 接口获取的 name
+            name: day.dayText || (day as any).name || `Day ${dayIndex + 1}`,
             dayNumber: (dayIndex + 1).toString(),
             sortOrder: dayIndex,
-            description: day.description,
+            description: day.description || null,
             packetId: packetId.toString(),
           });
         });
 
         // 5. Delete markers that are no longer in the incoming data
         const markersToDelete = existingMarkers.filter(
-          (marker) => !incomingMarkerIds.includes(marker.id)
+          (marker) => !incomingMarkerIds.has(marker.id)
         );
         if (markersToDelete.length > 0) {
           await markerRepository.remove(markersToDelete);
@@ -449,42 +644,36 @@ router.put(
 
         // 6. Delete itinerary days that are no longer in the incoming data
         const itineraryDaysToDelete = existingItineraryDays.filter(
-          (day) => !incomingItineraryDayIds.includes(day.id)
+          (day) => !incomingItineraryDayIds.has(day.id)
         );
         if (itineraryDaysToDelete.length > 0) {
           await itineraryDayRepository.remove(itineraryDaysToDelete);
         }
 
-        // 7. Upsert itinerary days
+        // 7. Batch upsert itinerary days
         if (processedItineraryDays.length > 0) {
-          for (const dayData of processedItineraryDays) {
-            const existingDay = existingItineraryDays.find(d => d.id === dayData.id);
+          const daysToSave: ItineraryDay[] = processedItineraryDays.map((dayData) => {
+            const existingDay = existingDayMap.get(dayData.id);
             if (existingDay) {
-              // Update existing
               Object.assign(existingDay, dayData);
-              await itineraryDayRepository.save(existingDay);
-            } else {
-              // Create new
-              const newDay = itineraryDayRepository.create(dayData);
-              await itineraryDayRepository.save(newDay);
+              return existingDay;
             }
-          }
+            return itineraryDayRepository.create(dayData as Partial<ItineraryDay>);
+          });
+          await itineraryDayRepository.save(daysToSave);
         }
 
-        // 8. Upsert markers
+        // 8. Batch upsert markers
         if (allMarkers.length > 0) {
-          for (const markerData of allMarkers) {
-            const existingMarker = existingMarkers.find(m => m.id === markerData.id);
+          const markersToSave: Marker[] = allMarkers.map((markerData) => {
+            const existingMarker = existingMarkerMap.get(markerData.id);
             if (existingMarker) {
-              // Update existing
               Object.assign(existingMarker, markerData);
-              await markerRepository.save(existingMarker);
-            } else {
-              // Create new
-              const newMarker = markerRepository.create(markerData);
-              await markerRepository.save(newMarker);
+              return existingMarker;
             }
-          }
+            return markerRepository.create(markerData as Partial<Marker>);
+          });
+          await markerRepository.save(markersToSave);
         }
 
         // Commit transaction
@@ -497,11 +686,9 @@ router.put(
           )
         );
       } catch (error) {
-        // Rollback transaction on error
         await queryRunner.rollbackTransaction();
         throw error;
       } finally {
-        // Release query runner
         await queryRunner.release();
       }
     } catch (error) {
@@ -522,7 +709,7 @@ router.put(
 router.delete("/:id", async (req: Request, res: Response) => {
   try {
     const userId = req.user?.sub;
-    const packetId = parseInt(req.params.id);
+    const packetId = parsePacketId(req.params.id);
 
     if (!userId) {
       return res
@@ -530,13 +717,12 @@ router.delete("/:id", async (req: Request, res: Response) => {
         .json(new PacketErrorResponseDto("User not authenticated"));
     }
 
-    if (isNaN(packetId)) {
+    if (packetId === null) {
       return res
         .status(400)
         .json(new PacketErrorResponseDto("Invalid packet ID"));
     }
 
-    // Start database transaction for atomicity
     const queryRunner = AppDataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
@@ -545,8 +731,8 @@ router.delete("/:id", async (req: Request, res: Response) => {
       const packetRepository = queryRunner.manager.getRepository(Packet);
       const itineraryDayRepository = queryRunner.manager.getRepository(ItineraryDay);
       const markerRepository = queryRunner.manager.getRepository(Marker);
+      const shareAccessRepository = queryRunner.manager.getRepository(PacketShareAccess);
 
-      // Verify packet belongs to current user
       const existingPacket = await packetRepository.findOne({
         where: { id: packetId, userId },
       });
@@ -558,31 +744,28 @@ router.delete("/:id", async (req: Request, res: Response) => {
           .json(new PacketErrorResponseDto("Packet not found or access denied"));
       }
 
-      // 1. Get all itinerary days for this packet
       const itineraryDays = await itineraryDayRepository.find({
         where: { packetId: packetId.toString() },
       });
 
-      // 2. Get all markers for these itinerary days
       if (itineraryDays.length > 0) {
         const itineraryDayIds = itineraryDays.map((day) => day.id);
         const markers = await markerRepository.find({
           where: { dayId: In(itineraryDayIds) },
         });
 
-        // 3. Delete markers first (they depend on itinerary days)
         if (markers.length > 0) {
           await markerRepository.remove(markers);
         }
 
-        // 4. Delete itinerary days (they depend on packet)
         await itineraryDayRepository.remove(itineraryDays);
       }
 
-      // 5. Finally delete the packet
+      // Clean up share access logs to prevent FK constraint failures
+      await shareAccessRepository.delete({ packetId: existingPacket.id });
+
       await packetRepository.remove(existingPacket);
 
-      // Commit transaction
       await queryRunner.commitTransaction();
 
       res.json({
@@ -590,11 +773,9 @@ router.delete("/:id", async (req: Request, res: Response) => {
         message: "Packet and related data deleted successfully",
       });
     } catch (error) {
-      // Rollback transaction on error
       await queryRunner.rollbackTransaction();
       throw error;
     } finally {
-      // Release query runner
       await queryRunner.release();
     }
   } catch (error) {
@@ -655,40 +836,41 @@ router.post(
           // Create ItineraryDay
           const itineraryDay = itineraryDayRepository.create({
             id: uuidV4(),
-            name: dayData.dayText,
+            name: dayData.dayText || `Day ${dayIndex + 1}`,
             packetId: savedPacket.id.toString(),
-            dayNumber: dayData.day,
+            dayNumber: dayData.day || (dayIndex + 1).toString(),
+            sortOrder: dayIndex,
             description: dayData.description || null,
           });
           const savedItineraryDay = await itineraryDayRepository.save(
             itineraryDay
           );
 
-          // Create Markers for this day
-          const dayMarkers = [];
-          for (
-            let trackIndex = 0;
-            trackIndex < dayData.tracks.length;
-            trackIndex++
-          ) {
-            const track = dayData.tracks[trackIndex];
-
-            const marker = markerRepository.create({
+          // Create Markers for this day (supports both `markers` from DTO and legacy `tracks`)
+          const items = Array.isArray(dayData.markers)
+            ? dayData.markers
+            : Array.isArray(dayData.tracks)
+            ? dayData.tracks
+            : [];
+          const markersToCreate = items.map((track: any, trackIndex: number) =>
+            markerRepository.create({
+              id: uuidV4(),
               title: track.title,
-              lng: track.location.lng,
-              lat: track.location.lat,
+              lng: track.location?.lng ?? track.lng,
+              lat: track.location?.lat ?? track.lat,
               packetId: savedPacket.id.toString(),
               userId,
               description: track.description || null,
               dayId: savedItineraryDay.id,
               type: track.type,
-              sortOrder: trackIndex + 1,
-            });
-            const savedMarker = await markerRepository.save(marker);
-            dayMarkers.push(savedMarker);
-          }
+              sortOrder: trackIndex,
+            })
+          );
+          const dayMarkers =
+            markersToCreate.length > 0
+              ? await markerRepository.save(markersToCreate)
+              : [];
 
-          // Add markers to itineraryDay object for response
           savedItineraryDay.markers = dayMarkers;
           createdItineraryDays.push(savedItineraryDay);
         }
@@ -762,19 +944,22 @@ router.get("/:id/with-itinerary", async (req: Request, res: Response) => {
         .json(new PacketErrorResponseDto("Packet not found or access denied"));
     }
 
-    // Query itinerary days
-    const itineraryDays = await itineraryDayRepository.find({
+    // Query itinerary days & batch-load markers (eliminates N+1)
+    const rawDays = await itineraryDayRepository.find({
       where: { packetId: packetId.toString() },
-      order: { dayNumber: "ASC" },
+      order: { sortOrder: "ASC" },
     });
+    const itineraryDays = sortDays(rawDays);
 
-    // Query markers for each itinerary day
-    for (const day of itineraryDays) {
-      const markers = await markerRepository.find({
-        where: { dayId: day.id },
+    if (itineraryDays.length > 0) {
+      const dayIds = itineraryDays.map((d) => d.id);
+      const allMarkers = await markerRepository.find({
+        where: { dayId: In(dayIds) },
         order: { sortOrder: "ASC" },
       });
-      day.markers = markers;
+      itineraryDays.forEach((day) => {
+        day.markers = allMarkers.filter((m) => m.dayId === day.id);
+      });
     }
 
     const responsePacket = {
@@ -800,12 +985,12 @@ router.get("/:id/with-itinerary", async (req: Request, res: Response) => {
   }
 });
 
-// Helper function to generate share code
+// Helper function to generate cryptographically secure share code
 function generateShareCode(): string {
   const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // Exclude confusing characters
   let result = '';
   for (let i = 0; i < 8; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
+    result += chars.charAt(crypto.randomInt(0, chars.length));
   }
   return result;
 }
@@ -817,8 +1002,8 @@ router.post(
   async (req: Request, res: Response) => {
     try {
       const userId = req.user?.sub;
-      const packetId = parseInt(req.params.id);
-      const { shareType, description } = req.body;
+      const packetId = parsePacketId(req.params.id);
+      const { shareType } = req.body;
 
       if (!userId) {
         return res
@@ -826,7 +1011,7 @@ router.post(
           .json(new ShareErrorResponseDto("User not authenticated"));
       }
 
-      if (isNaN(packetId)) {
+      if (packetId === null) {
         return res
           .status(400)
           .json(new ShareErrorResponseDto("Invalid packet ID"));
@@ -847,36 +1032,36 @@ router.post(
           );
       }
 
-      // Generate unique share code
-      let shareCode = generateShareCode();
-      let attempts = 0;
-      
-      // Ensure share code is unique
-      while (attempts < 10) {
-        const existingPacket = await packetRepository.findOne({
-          where: { shareCode },
-        });
-        
-        if (!existingPacket) {
-          break;
+      // Preserve existing shareCode & shareViews if already shared
+      if (!packet.shareCode) {
+        let shareCode = generateShareCode();
+        let attempts = 0;
+
+        while (attempts < 10) {
+          const existingPacket = await packetRepository.findOne({
+            where: { shareCode },
+          });
+
+          if (!existingPacket) {
+            break;
+          }
+
+          shareCode = generateShareCode();
+          attempts++;
         }
-        
-        shareCode = generateShareCode();
-        attempts++;
+
+        if (attempts >= 10) {
+          return res
+            .status(500)
+            .json(new ShareErrorResponseDto("Failed to generate unique share code"));
+        }
+
+        packet.shareCode = shareCode;
+        packet.shareEnabledAt = new Date();
+        packet.shareViews = packet.shareViews || 0;
       }
 
-      if (attempts >= 10) {
-        return res
-          .status(500)
-          .json(new ShareErrorResponseDto("Failed to generate unique share code"));
-      }
-
-      // Update packet with sharing information
-      packet.shareCode = shareCode;
       packet.shareType = shareType;
-      packet.shareEnabledAt = new Date();
-      packet.shareViews = 0;
-
       await packetRepository.save(packet);
 
       // Get base URL from request headers
@@ -1023,7 +1208,6 @@ router.get("/:id/share/stats", async (req: Request, res: Response) => {
       recentAccess: recentAccess.map(access => ({
         accessedAt: access.accessedAt,
         accessType: access.accessType,
-        visitorIp: access.visitorIp,
       })),
     };
 

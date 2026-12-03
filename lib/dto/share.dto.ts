@@ -55,7 +55,6 @@ export class SharedPacketDto {
   shareViews: number;
   author: {
     name: string;
-    userId: string;
   };
   itineraryDays: any[];
   markers: any[];
@@ -68,11 +67,13 @@ export class SharedPacketDto {
     this.shareType = packet.shareType;
     this.shareViews = packet.shareViews || 0;
     this.author = {
-      name: 'Travel Planner', // For now, we don't have user names
-      userId: packet.userId,
+      name: 'Travel Planner',
     };
-    this.itineraryDays = packet.itineraryDays || [];
-    this.markers = packet.markers || [];
+    this.itineraryDays = (packet.itineraryDays || []).map((day: any) => ({
+      ...day,
+      markers: (day.markers || []).map(({ userId: _uid, ...rest }: any) => rest),
+    }));
+    this.markers = (packet.markers || []).map(({ userId: _uid, ...rest }: any) => rest);
     this.createdAt = packet.createdAt;
   }
 }
