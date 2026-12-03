@@ -62,24 +62,27 @@ async function enrichMarketplacePackets(packets: Packet[], currentUserId?: strin
 
   const daysByPacket = new Map<string, ItineraryDay[]>();
   allDays.forEach((d) => {
-    const arr = daysByPacket.get(d.packetId) || [];
+    const key = String(d.packetId);
+    const arr = daysByPacket.get(key) || [];
     arr.push(d);
-    daysByPacket.set(d.packetId, arr);
+    daysByPacket.set(key, arr);
   });
 
   const markersByDay = new Map<string, Marker[]>();
   allMarkers.forEach((m) => {
-    const arr = markersByDay.get(m.dayId) || [];
+    const key = String(m.dayId);
+    const arr = markersByDay.get(key) || [];
     arr.push(m);
-    markersByDay.set(m.dayId, arr);
+    markersByDay.set(key, arr);
   });
 
   const favCountByPacket = new Map<string, number>();
   const userFavSet = new Set<string>();
   allFavorites.forEach((f) => {
-    favCountByPacket.set(f.packetId, (favCountByPacket.get(f.packetId) || 0) + 1);
+    const key = String(f.packetId);
+    favCountByPacket.set(key, (favCountByPacket.get(key) || 0) + 1);
     if (currentUserId && f.userId === currentUserId) {
-      userFavSet.add(f.packetId);
+      userFavSet.add(key);
     }
   });
 
@@ -87,14 +90,15 @@ async function enrichMarketplacePackets(packets: Packet[], currentUserId?: strin
   const userPurchasedSet = new Set<string>();
   allPurchases.forEach((p) => {
     if (p.revoked) return;
-    salesCountByPacket.set(p.itemId, (salesCountByPacket.get(p.itemId) || 0) + 1);
+    const key = String(p.itemId);
+    salesCountByPacket.set(key, (salesCountByPacket.get(key) || 0) + 1);
     if (currentUserId && p.userId === currentUserId) {
-      userPurchasedSet.add(p.itemId);
+      userPurchasedSet.add(key);
     }
   });
 
   return packets.map((packet) => {
-    const pid = packet.id.toString();
+    const pid = String(packet.id);
     const sortedDays = sortDays(daysByPacket.get(pid) || []);
     const priceNum = parseFloat(packet.cost || "0") || 0;
     const isPaid = priceNum > 0;
@@ -107,7 +111,7 @@ async function enrichMarketplacePackets(packets: Packet[], currentUserId?: strin
     let places = 0;
 
     for (const d of sortedDays) {
-      const ms = markersByDay.get(d.id) || [];
+      const ms = markersByDay.get(String(d.id)) || [];
       places += ms.length;
       for (const m of ms) {
         if (previewCoords.length >= maxPreviewPins) continue;

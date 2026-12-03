@@ -509,11 +509,17 @@ authRouter.get("/creator/dashboard", async (req: Request, res: Response) => {
     ]);
 
     const favMap = new Map<string, number>();
-    favs.forEach((f) => favMap.set(f.packetId, (favMap.get(f.packetId) || 0) + 1));
+    favs.forEach((f) => {
+      const k = String(f.packetId);
+      favMap.set(k, (favMap.get(k) || 0) + 1);
+    });
 
     const salesMap = new Map<string, number>();
     purchases.forEach((p) => {
-      if (!p.revoked) salesMap.set(p.itemId, (salesMap.get(p.itemId) || 0) + 1);
+      if (!p.revoked) {
+        const k = String(p.itemId);
+        salesMap.set(k, (salesMap.get(k) || 0) + 1);
+      }
     });
 
     const reviewMap = new Map<number, { reviewCount: number; avgRating: number }>();
